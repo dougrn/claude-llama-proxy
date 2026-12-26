@@ -1,0 +1,14 @@
+# Binários e builds
+bin/
+*.exe
+*.out
+/claude-llama-proxy
+
+# Configuração local (pode conter chaves e IPs privados)
+config.json
+
+# Logs e arquivos de sistema
+*.log
+.DS_Store
+Thumbs.db
+

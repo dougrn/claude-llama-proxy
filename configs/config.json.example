@@ -1,0 +1,12 @@
+{
+  "listen": ":8000",
+  "default": "http://127.0.0.1:8080",
+  "routes": {
+    "provider-externo": {
+      "url": "https://api.example.com/v1",
+      "api_key": "COLOQUE_SUA_CHAVE_AQUI"
+    },
+    "llama.cpp": "http://127.0.0.1:8080",
+    "llama-small.cpp": "http://127.0.0.1:8090"
+  }
+}
