@@ -26,10 +26,48 @@ func (rc *RouteConfig) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type AutoConfig struct {
+	Alias            string `json:"alias,omitempty"`
+	Small            string `json:"small"`
+	Large            string `json:"large"`
+	MaxSmallBytes    int    `json:"max_small_bytes,omitempty"`
+	MaxSmallMessages int    `json:"max_small_messages,omitempty"`
+	SessionAffinity  *bool  `json:"session_affinity,omitempty"`
+}
+
+func (ac *AutoConfig) effectiveAlias() string {
+	if ac.Alias == "" {
+		return "auto"
+	}
+	return ac.Alias
+}
+
+func (ac *AutoConfig) effectiveMaxSmallBytes() int {
+	if ac.MaxSmallBytes <= 0 {
+		return 16384
+	}
+	return ac.MaxSmallBytes
+}
+
+func (ac *AutoConfig) effectiveMaxSmallMessages() int {
+	if ac.MaxSmallMessages <= 0 {
+		return 4
+	}
+	return ac.MaxSmallMessages
+}
+
+func (ac *AutoConfig) affinityEnabled() bool {
+	if ac.SessionAffinity == nil {
+		return true
+	}
+	return *ac.SessionAffinity
+}
+
 type Config struct {
 	Listen  string                 `json:"listen"`
 	Default string                 `json:"default"`
 	Routes  map[string]RouteConfig `json:"routes"`
+	Auto    *AutoConfig            `json:"auto,omitempty"`
 }
 
 func LoadConfig(path string) (*Config, error) {

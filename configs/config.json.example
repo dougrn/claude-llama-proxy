@@ -8,5 +8,13 @@
     },
     "llama.cpp": "http://127.0.0.1:8080",
     "llama-small.cpp": "http://127.0.0.1:8090"
+  },
+  "auto": {
+    "alias": "auto",
+    "small": "llama-small.cpp",
+    "large": "llama.cpp",
+    "max_small_bytes": 16384,
+    "max_small_messages": 4,
+    "session_affinity": true
   }
 }

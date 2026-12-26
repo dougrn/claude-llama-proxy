@@ -126,3 +126,96 @@ func TestStreamMetrics(t *testing.T) {
 		t.Fatalf("summary = %q, esperado conter '50.0 t/s'", sum)
 	}
 }
+
+func TestAutoRouting(t *testing.T) {
+	makeBackend := func(name string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var payload struct {
+				Model string `json:"model"`
+			}
+			_ = json.Unmarshal(body, &payload)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"backend": name,
+				"model":   payload.Model,
+			})
+		}))
+	}
+
+	big := makeBackend("big")
+	defer big.Close()
+	small := makeBackend("small")
+	defer small.Close()
+
+	rt, err := NewRouter(&Config{
+		Listen:  ":0",
+		Default: big.URL,
+		Routes: map[string]RouteConfig{
+			"llama-big":   {URL: big.URL},
+			"llama-small": {URL: small.URL},
+		},
+		Auto: &AutoConfig{
+			Alias:            "auto",
+			Small:            "llama-small",
+			Large:            "llama-big",
+			MaxSmallBytes:    300,
+			MaxSmallMessages: 2,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+
+	send := func(body string) (string, string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		rt.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, quer 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var got map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return got["backend"], got["model"]
+	}
+
+	// 1. Prompt simples sem tools -> small + model reescrito
+	if b, m := send(`{"model":"auto","messages":[{"role":"user","content":"resuma em 1 linha"}]}`); b != "small" || m != "llama-small" {
+		t.Errorf("simples: got (%s, %s), quer (small, llama-small)", b, m)
+	}
+
+	// 2. Com tools -> large + afinidade de sessão
+	if b, m := send(`{"model":"auto","system":"sys1","tools":[{"name":"bash"}],"messages":[{"role":"user","content":"oi"}]}`); b != "big" || m != "llama-big" {
+		t.Errorf("tools: got (%s, %s), quer (big, llama-big)", b, m)
+	}
+
+	// 3. Mesmo system + primeira mensagem sem tools -> mantém afinidade em large
+	if b, m := send(`{"model":"auto","system":"sys1","messages":[{"role":"user","content":"oi"}]}`); b != "big" || m != "llama-big" {
+		t.Errorf("afinidade: got (%s, %s), quer (big, llama-big)", b, m)
+	}
+
+	// 4. Thinking habilitado -> large
+	if b, m := send(`{"model":"auto","thinking":{"type":"enabled"},"messages":[{"role":"user","content":"oi"}]}`); b != "big" || m != "llama-big" {
+		t.Errorf("thinking: got (%s, %s), quer (big, llama-big)", b, m)
+	}
+
+	// 5. Mais mensagens que max_small_messages -> large
+	if b, m := send(`{"model":"auto","messages":[{"role":"user","content":"1"},{"role":"assistant","content":"2"},{"role":"user","content":"3"}]}`); b != "big" || m != "llama-big" {
+		t.Errorf("messages_count: got (%s, %s), quer (big, llama-big)", b, m)
+	}
+
+	// 6. Body maior que max_small_bytes -> large
+	longText := strings.Repeat("a", 320)
+	if b, m := send(`{"model":"auto","messages":[{"role":"user","content":"` + longText + `"}]}`); b != "big" || m != "llama-big" {
+		t.Errorf("body_size: got (%s, %s), quer (big, llama-big)", b, m)
+	}
+
+	// 7. Rota explícita continua sem alteração
+	if b, m := send(`{"model":"llama-small","tools":[{"name":"bash"}],"messages":[{"role":"user","content":"oi"}]}`); b != "small" || m != "llama-small" {
+		t.Errorf("explicita: got (%s, %s), quer (small, llama-small)", b, m)
+	}
+}

@@ -19,6 +19,7 @@ type modelPayload struct {
 }
 
 type routeEntry struct {
+	name   string
 	target *url.URL
 	proxy  *httputil.ReverseProxy
 }
@@ -27,6 +28,7 @@ type Router struct {
 	defaultTarget *url.URL
 	defaultProxy  *httputil.ReverseProxy
 	routes        map[string]routeEntry
+	auto          *autoRouter
 	reqSeq        atomic.Uint64
 	inFlight      atomic.Int64
 }
@@ -81,44 +83,59 @@ func NewRouter(cfg *Config) (*Router, error) {
 			return nil, fmt.Errorf("URL inválida para modelo %q: %q", model, rc.URL)
 		}
 		rt.routes[strings.ToLower(strings.TrimSpace(model))] = routeEntry{
+			name:   model,
 			target: u,
 			proxy:  newReverseProxy(u, rc.APIKey),
 		}
 	}
 
+	if cfg.Auto != nil {
+		ar := newAutoRouter(cfg.Auto)
+		if ar.smallRoute == "" || ar.largeRoute == "" {
+			return nil, fmt.Errorf("config 'auto' exige os campos 'small' e 'large'")
+		}
+		if _, ok := rt.routes[ar.smallRoute]; !ok {
+			return nil, fmt.Errorf("rota auto.small %q não encontrada em 'routes'", cfg.Auto.Small)
+		}
+		if _, ok := rt.routes[ar.largeRoute]; !ok {
+			return nil, fmt.Errorf("rota auto.large %q não encontrada em 'routes'", cfg.Auto.Large)
+		}
+		rt.auto = ar
+	}
+
 	return rt, nil
 }
 
-func extractModel(r *http.Request) (string, error) {
+func extractModelAndBody(r *http.Request) (string, []byte, error) {
 	if r.Body == nil || r.Method == http.MethodGet || r.Method == http.MethodHead {
-		return "", nil
+		return "", nil, nil
 	}
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if ct != "" && !strings.Contains(ct, "json") {
-		return "", nil
+		return "", nil, nil
 	}
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	_ = r.Body.Close()
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
 
 	if len(body) == 0 {
-		return "", nil
+		return "", body, nil
 	}
 	var payload modelPayload
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return "", nil
+		return "", body, nil
 	}
-	return strings.TrimSpace(payload.Model), nil
+	return strings.TrimSpace(payload.Model), body, nil
 }
 
 func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
-	model, err := extractModel(r)
+	model, body, err := extractModelAndBody(r)
 	if err != nil {
 		log.Printf("erro ao ler body %s %s: %v", r.Method, r.URL.Path, err)
 		http.Error(w, "failed to read request body", http.StatusBadRequest)
@@ -127,14 +144,23 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	target := rt.defaultTarget
 	proxy := rt.defaultProxy
-	if model != "" {
+	label := model
+	if rt.auto.matches(model) {
+		decision := rt.auto.decide(body)
+		entry := rt.routes[decision.targetRoute]
+		target = entry.target
+		proxy = entry.proxy
+		rewritten := rewriteModelField(body, entry.name)
+		r.Body = io.NopCloser(bytes.NewReader(rewritten))
+		r.ContentLength = int64(len(rewritten))
+		label = fmt.Sprintf("%s->%s (%s)", model, entry.name, decision.reason)
+	} else if model != "" {
 		if entry, ok := rt.routes[strings.ToLower(model)]; ok {
 			target = entry.target
 			proxy = entry.proxy
 		}
 	}
 
-	label := model
 	if label == "" {
 		label = "-"
 	}

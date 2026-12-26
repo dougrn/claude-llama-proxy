@@ -31,6 +31,13 @@ func main() {
 		}
 		log.Printf("  rota: %s -> %s%s", model, rc.URL, authInfo)
 	}
+	if cfg.Auto != nil {
+		alias := cfg.Auto.Alias
+		if alias == "" {
+			alias = "auto"
+		}
+		log.Printf("  auto: %s -> small=%s | large=%s", alias, cfg.Auto.Small, cfg.Auto.Large)
+	}
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,

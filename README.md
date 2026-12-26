@@ -31,6 +31,7 @@ Claude Code ──▶ claude-llama-proxy (:8000) ──┬── "llama.cpp"    
 ## Recursos
 
 - **Roteamento por modelo (case-insensitive)** preservando o corpo original da requisição.
+- **Roteamento automático opcional (`auto`)** por heurística (presença de `tools`/`thinking`, tamanho do payload e número de mensagens), com afinidade de sessão para preservar o KV cache do `llama.cpp`.
 - **Streaming SSE sem buffer** (`FlushInterval: -1`) e sem timeout de resposta (`ResponseHeaderTimeout: 0`) para suportar *prefills* longos no `llama.cpp`.
 - **Injeção de credenciais por rota**: quando `api_key` é informada, envia automaticamente `Authorization: Bearer <api_key>` e `x-api-key: <api_key>`.
 - **Deduplicação de prefixo `/v1`**: se a URL de destino terminar em `/v1` e a requisição já começar com `/v1/`, o prefixo não é duplicado.
@@ -53,6 +54,7 @@ claude-llama-proxy/
 │   └── banner.jpg                  # Banner do projeto
 ├── internal/
 │   └── proxy/
+│       ├── auto.go                 # Heurística e afinidade de sessão para rota virtual "auto"
 │       ├── config.go               # Leitura e parse de configuração
 │       ├── metrics.go              # Coleta de métricas SSE/JSON (TTFT, tokens, t/s)
 │       ├── router.go               # Roteamento reverso e proxy SSE
@@ -101,6 +103,16 @@ Exemplo de `config.json`:
 | `listen` | Endereço/porta de escuta do proxy (padrão: `:8000`). |
 | `default` | Backend padrão quando o `model` não está em `routes` ou em requisições sem JSON (ex.: `GET /health`). |
 | `routes` | Mapa de `model` (case-insensitive) para uma URL string **ou** objeto `{ "url": "...", "api_key": "..." }`. |
+| `auto` | *(Opcional)* Habilita roteamento automático por heurística quando o cliente pede `alias` (padrão: `"auto"`). Campos: `small`, `large`, `max_small_bytes` (padrão: `16384`), `max_small_messages` (padrão: `4`) e `session_affinity` (padrão: `true`). |
+
+### Roteamento automático (`auto`)
+
+Quando o bloco `auto` está configurado no `config.json`, requisições com `"model": "auto"` (case-insensitive) são classificadas sem latência extra:
+
+- Vai para **`large`** se `thinking` estiver ativo (`enabled`/`adaptive`), se houver `tools`, se o body passar de `max_small_bytes` ou se `messages` passar de `max_small_messages`.
+- Caso contrário, vai para **`small`**.
+- O campo `model` no JSON é reescrito para o nome da rota escolhida antes de encaminhar.
+- Com `session_affinity: true`, sessões promovidas para `large` permanecem fixadas em `large` (evitando perder o KV cache no `llama.cpp` no meio de uma conversa).
 
 ### 2. Executar
 
