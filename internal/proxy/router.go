@@ -2,7 +2,9 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -14,14 +16,27 @@ import (
 	"time"
 )
 
+type routeRetryError struct {
+	err error
+}
+
+func (e *routeRetryError) Error() string { return e.err.Error() }
+
+type retryErrKey struct{}
+
 type modelPayload struct {
 	Model string `json:"model"`
 }
 
 type routeEntry struct {
-	name   string
-	target *url.URL
-	proxy  *httputil.ReverseProxy
+	name       string
+	target     *url.URL
+	apiKey     string
+	proxy      *httputil.ReverseProxy
+	active     *atomic.Int64
+	timeout    time.Duration
+	maxRetries int
+	fallback   string
 }
 
 type Router struct {
@@ -33,14 +48,14 @@ type Router struct {
 	inFlight      atomic.Int64
 }
 
-func newReverseProxy(target *url.URL, apiKey string) *httputil.ReverseProxy {
+func newReverseProxy(target *url.URL, apiKey string, respTimeout time.Duration, allowRetry bool) *httputil.ReverseProxy {
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.FlushInterval = -1 // streaming SSE sem buffer
 	proxy.Transport = &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 0, // sem timeout para prefills longos no llama.cpp
+		ResponseHeaderTimeout: respTimeout, // 0 = sem timeout para prefills longos no llama.cpp
 	}
 	targetHasV1 := strings.TrimSuffix(target.Path, "/") == "/v1"
 	origDirector := proxy.Director
@@ -58,7 +73,22 @@ func newReverseProxy(target *url.URL, apiKey string) *httputil.ReverseProxy {
 			req.Header.Set("x-api-key", apiKey)
 		}
 	}
+	if allowRetry {
+		proxy.ModifyResponse = func(resp *http.Response) error {
+			if resp.StatusCode >= http.StatusInternalServerError {
+				_ = resp.Body.Close()
+				return &routeRetryError{err: fmt.Errorf("status %d", resp.StatusCode)}
+			}
+			return nil
+		}
+	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if allowRetry {
+			if slot, ok := r.Context().Value(retryErrKey{}).(*error); ok && slot != nil {
+				*slot = err
+				return
+			}
+		}
 		log.Printf("erro ao encaminhar %s %s -> %s: %v", r.Method, r.URL.Path, target.String(), err)
 		http.Error(w, "bad gateway: "+err.Error(), http.StatusBadGateway)
 	}
@@ -73,7 +103,7 @@ func NewRouter(cfg *Config) (*Router, error) {
 
 	rt := &Router{
 		defaultTarget: defURL,
-		defaultProxy:  newReverseProxy(defURL, ""),
+		defaultProxy:  newReverseProxy(defURL, "", 0, false),
 		routes:        make(map[string]routeEntry, len(cfg.Routes)),
 	}
 
@@ -82,10 +112,28 @@ func NewRouter(cfg *Config) (*Router, error) {
 		if err != nil || u.Scheme == "" || u.Host == "" {
 			return nil, fmt.Errorf("URL inválida para modelo %q: %q", model, rc.URL)
 		}
+		respTimeout := time.Duration(rc.TimeoutSeconds) * time.Second
+		if respTimeout < 0 {
+			respTimeout = 0
+		}
+		allowRetry := rc.MaxRetries > 1 || rc.Fallback != "" || respTimeout > 0
 		rt.routes[strings.ToLower(strings.TrimSpace(model))] = routeEntry{
-			name:   model,
-			target: u,
-			proxy:  newReverseProxy(u, rc.APIKey),
+			name:       model,
+			target:     u,
+			apiKey:     rc.APIKey,
+			proxy:      newReverseProxy(u, rc.APIKey, respTimeout, allowRetry),
+			active:     &atomic.Int64{},
+			timeout:    respTimeout,
+			maxRetries: rc.MaxRetries,
+			fallback:   strings.ToLower(strings.TrimSpace(rc.Fallback)),
+		}
+	}
+
+	for model, entry := range rt.routes {
+		if entry.fallback != "" {
+			if _, ok := rt.routes[entry.fallback]; !ok {
+				return nil, fmt.Errorf("fallback %q da rota %q não encontrado em 'routes'", entry.fallback, model)
+			}
 		}
 	}
 
@@ -96,6 +144,11 @@ func NewRouter(cfg *Config) (*Router, error) {
 		}
 		if _, ok := rt.routes[ar.smallRoute]; !ok {
 			return nil, fmt.Errorf("rota auto.small %q não encontrada em 'routes'", cfg.Auto.Small)
+		}
+		if ar.mediumRoute != "" {
+			if _, ok := rt.routes[ar.mediumRoute]; !ok {
+				return nil, fmt.Errorf("rota auto.medium %q não encontrada em 'routes'", cfg.Auto.Medium)
+			}
 		}
 		if _, ok := rt.routes[ar.largeRoute]; !ok {
 			return nil, fmt.Errorf("rota auto.large %q não encontrada em 'routes'", cfg.Auto.Large)
@@ -144,18 +197,36 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	target := rt.defaultTarget
 	proxy := rt.defaultProxy
+	var selectedEntry *routeEntry
+	var forwardBody []byte = body
 	label := model
 	if rt.auto.matches(model) {
 		decision := rt.auto.decide(body)
+		if rt.auto.llmClassifier && decision.reason != "tool_result" && decision.reason != "session_large" {
+			var p autoInspectPayload
+			if json.Unmarshal(body, &p) == nil {
+				userText, _ := extractLastUserText(p.Messages)
+				if smallEntry, ok := rt.routes[rt.auto.smallRoute]; ok {
+					if llmDec, used := rt.auto.classifyWithSmall(r.Context(), smallEntry.target, smallEntry.name, smallEntry.apiKey, userText); used {
+						decision = llmDec
+					}
+				}
+			}
+		}
+		if medEntry, ok := rt.routes[rt.auto.mediumRoute]; ok {
+			decision = rt.auto.overflowIfMediumBusy(decision, medEntry.active.Load())
+		}
 		entry := rt.routes[decision.targetRoute]
+		selectedEntry = &entry
 		target = entry.target
 		proxy = entry.proxy
-		rewritten := rewriteModelField(body, entry.name)
-		r.Body = io.NopCloser(bytes.NewReader(rewritten))
-		r.ContentLength = int64(len(rewritten))
+		forwardBody = rewriteModelField(body, entry.name)
+		r.Body = io.NopCloser(bytes.NewReader(forwardBody))
+		r.ContentLength = int64(len(forwardBody))
 		label = fmt.Sprintf("%s->%s (%s)", model, entry.name, decision.reason)
 	} else if model != "" {
 		if entry, ok := rt.routes[strings.ToLower(model)]; ok {
+			selectedEntry = &entry
 			target = entry.target
 			proxy = entry.proxy
 		}
@@ -168,12 +239,75 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := rt.reqSeq.Add(1)
 	active := rt.inFlight.Add(1)
 	defer rt.inFlight.Add(-1)
+	if selectedEntry != nil && selectedEntry.active != nil {
+		selectedEntry.active.Add(1)
+		defer selectedEntry.active.Add(-1)
+	}
 
 	log.Printf("#%d [START] %s %s model=%s -> %s (ativas: %d)", id, r.Method, r.URL.Path, label, target.Host, active)
 
 	m := &streamMetrics{id: id, modelLabel: label, start: start, status: http.StatusOK}
 	mw := &metricsWriter{ResponseWriter: w, m: m}
-	proxy.ServeHTTP(mw, r)
+
+	if selectedEntry != nil && (selectedEntry.maxRetries > 1 || selectedEntry.fallback != "" || selectedEntry.timeout > 0) {
+		attempts := selectedEntry.maxRetries
+		if attempts <= 0 {
+			attempts = 1
+		}
+		var lastErr error
+		succeeded := false
+		for attempt := 1; attempt <= attempts; attempt++ {
+			if r.Context().Err() != nil {
+				lastErr = r.Context().Err()
+				break
+			}
+			var attemptErr error
+			reqCtx := context.WithValue(r.Context(), retryErrKey{}, &attemptErr)
+			reqCopy := r.Clone(reqCtx)
+			if len(forwardBody) > 0 {
+				reqCopy.Body = io.NopCloser(bytes.NewReader(forwardBody))
+				reqCopy.ContentLength = int64(len(forwardBody))
+			}
+			proxy.ServeHTTP(mw, reqCopy)
+			if attemptErr == nil {
+				succeeded = true
+				break
+			}
+			lastErr = attemptErr
+			log.Printf("#%d [RETRY] model=%s tentativa %d/%d falhou (%v)", id, selectedEntry.name, attempt, attempts, attemptErr)
+		}
+		if !succeeded {
+			if selectedEntry.fallback != "" {
+				fb := rt.routes[selectedEntry.fallback]
+				fbBody := forwardBody
+				if len(forwardBody) > 0 {
+					fbBody = rewriteModelField(forwardBody, fb.name)
+				}
+				fbReq := r.Clone(r.Context())
+				if len(fbBody) > 0 {
+					fbReq.Body = io.NopCloser(bytes.NewReader(fbBody))
+					fbReq.ContentLength = int64(len(fbBody))
+				}
+				log.Printf("#%d [FALLBACK] model=%s -> %s (após %d tentativas)", id, selectedEntry.name, fb.name, attempts)
+				label = fmt.Sprintf("%s->%s (fallback)", label, fb.name)
+				m.modelLabel = label
+				target = fb.target
+				if fb.active != nil {
+					fb.active.Add(1)
+					defer fb.active.Add(-1)
+				}
+				fb.proxy.ServeHTTP(mw, fbReq)
+			} else if lastErr != nil {
+				code := http.StatusBadGateway
+				if errors.Is(lastErr, context.DeadlineExceeded) || strings.Contains(strings.ToLower(lastErr.Error()), "timeout") {
+					code = http.StatusGatewayTimeout
+				}
+				http.Error(mw, "bad gateway: "+lastErr.Error(), code)
+			}
+		}
+	} else {
+		proxy.ServeHTTP(mw, r)
+	}
 	m.finalize()
 
 	remaining := rt.inFlight.Load() - 1

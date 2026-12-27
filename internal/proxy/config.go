@@ -7,8 +7,11 @@ import (
 )
 
 type RouteConfig struct {
-	URL    string `json:"url"`
-	APIKey string `json:"api_key,omitempty"`
+	URL            string `json:"url"`
+	APIKey         string `json:"api_key,omitempty"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+	MaxRetries     int    `json:"max_retries,omitempty"`
+	Fallback       string `json:"fallback,omitempty"`
 }
 
 func (rc *RouteConfig) UnmarshalJSON(data []byte) error {
@@ -27,12 +30,23 @@ func (rc *RouteConfig) UnmarshalJSON(data []byte) error {
 }
 
 type AutoConfig struct {
-	Alias            string `json:"alias,omitempty"`
-	Small            string `json:"small"`
-	Large            string `json:"large"`
-	MaxSmallBytes    int    `json:"max_small_bytes,omitempty"`
-	MaxSmallMessages int    `json:"max_small_messages,omitempty"`
-	SessionAffinity  *bool  `json:"session_affinity,omitempty"`
+	Alias                    string `json:"alias,omitempty"`
+	Small                    string `json:"small"`
+	Medium                   string `json:"medium,omitempty"`
+	Large                    string `json:"large"`
+	MaxSmallBytes            int    `json:"max_small_bytes,omitempty"`
+	MaxSmallMessages         int    `json:"max_small_messages,omitempty"`
+	MaxMediumBytes           int    `json:"max_medium_bytes,omitempty"`
+	MaxMediumMessages        int    `json:"max_medium_messages,omitempty"`
+	MediumMaxConcurrent      int    `json:"medium_max_concurrent,omitempty"`
+	MediumOverflow           string `json:"medium_overflow,omitempty"`
+	SessionAffinity          *bool  `json:"session_affinity,omitempty"`
+	AllowTools               bool   `json:"allow_tools,omitempty"`
+	AllowThinking            bool   `json:"allow_thinking,omitempty"`
+	ToolResultsToSmall       bool   `json:"tool_results_to_small,omitempty"`
+	TaskRouting              bool   `json:"task_routing,omitempty"`
+	LLMClassifier            bool   `json:"llm_classifier,omitempty"`
+	ClassifierTimeoutSeconds int    `json:"classifier_timeout_seconds,omitempty"`
 }
 
 func (ac *AutoConfig) effectiveAlias() string {

@@ -36,7 +36,11 @@ func main() {
 		if alias == "" {
 			alias = "auto"
 		}
-		log.Printf("  auto: %s -> small=%s | large=%s", alias, cfg.Auto.Small, cfg.Auto.Large)
+		if cfg.Auto.Medium != "" {
+			log.Printf("  auto: %s -> small=%s | medium=%s | large=%s", alias, cfg.Auto.Small, cfg.Auto.Medium, cfg.Auto.Large)
+		} else {
+			log.Printf("  auto: %s -> small=%s | large=%s", alias, cfg.Auto.Small, cfg.Auto.Large)
+		}
 	}
 
 	srv := &http.Server{

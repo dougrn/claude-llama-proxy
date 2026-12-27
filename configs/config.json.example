@@ -4,7 +4,10 @@
   "routes": {
     "provider-externo": {
       "url": "https://api.example.com/v1",
-      "api_key": "COLOQUE_SUA_CHAVE_AQUI"
+      "api_key": "COLOQUE_SUA_CHAVE_AQUI",
+      "timeout_seconds": 30,
+      "max_retries": 3,
+      "fallback": "llama.cpp"
     },
     "llama.cpp": "http://127.0.0.1:8080",
     "llama-small.cpp": "http://127.0.0.1:8090"
@@ -12,9 +15,20 @@
   "auto": {
     "alias": "auto",
     "small": "llama-small.cpp",
-    "large": "llama.cpp",
+    "medium": "llama.cpp",
+    "large": "provider-externo",
     "max_small_bytes": 16384,
     "max_small_messages": 4,
-    "session_affinity": true
+    "max_medium_bytes": 131072,
+    "max_medium_messages": 24,
+    "medium_max_concurrent": 1,
+    "medium_overflow": "large",
+    "session_affinity": true,
+    "allow_tools": false,
+    "allow_thinking": false,
+    "tool_results_to_small": false,
+    "task_routing": false,
+    "llm_classifier": false,
+    "classifier_timeout_seconds": 5
   }
 }
