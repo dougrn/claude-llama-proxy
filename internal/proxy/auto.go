@@ -538,14 +538,24 @@ func lastMessageHasToolResult(messages []json.RawMessage) bool {
 		return false
 	}
 	var msg struct {
-		Content []struct {
-			Type string `json:"type"`
-		} `json:"content"`
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
 	}
 	if json.Unmarshal(messages[len(messages)-1], &msg) != nil {
 		return false
 	}
-	for _, block := range msg.Content {
+	// Formato OpenAI (/v1/chat/completions): role="tool"
+	if strings.EqualFold(strings.TrimSpace(msg.Role), "tool") {
+		return true
+	}
+	// Formato Anthropic (/v1/messages): content[].type="tool_result"
+	var blocks []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(msg.Content, &blocks) != nil {
+		return false
+	}
+	for _, block := range blocks {
 		if strings.EqualFold(strings.TrimSpace(block.Type), "tool_result") {
 			return true
 		}
@@ -565,6 +575,156 @@ func sessionKey(p *autoInspectPayload) (string, bool) {
 	h.Write(p.Messages[0])
 	sum := h.Sum(nil)
 	return string(sum[:16]), true
+}
+
+func detectToolLoop(messages []json.RawMessage) (string, bool) {
+	if len(messages) < 4 {
+		return "", false
+	}
+
+	// 1. Conta quantos turnos recentes são retornos de ferramenta sem texto novo do usuário
+	// (suporta tanto OpenAI role="tool" quanto Anthropic role="user" com tool_result).
+	consecutiveToolResults := 0
+	errorToolResults := 0
+	for i := len(messages) - 1; i >= 0; i-- {
+		var msg struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(messages[i], &msg) != nil {
+			break
+		}
+		role := strings.ToLower(strings.TrimSpace(msg.Role))
+		if role == "assistant" {
+			continue
+		}
+		if role == "tool" {
+			consecutiveToolResults++
+			if consecutiveToolResults >= 6 {
+				break
+			}
+			continue
+		}
+		if role != "user" {
+			break
+		}
+		var blocks []struct {
+			Type    string `json:"type"`
+			Text    string `json:"text"`
+			IsError bool   `json:"is_error"`
+		}
+		if json.Unmarshal(msg.Content, &blocks) != nil {
+			break
+		}
+		hasTR := false
+		hasUserText := false
+		hasErr := false
+		for _, b := range blocks {
+			switch strings.ToLower(strings.TrimSpace(b.Type)) {
+			case "tool_result":
+				hasTR = true
+				if b.IsError {
+					hasErr = true
+				}
+			case "text":
+				if stripInjectedBlocks(b.Text) != "" {
+					hasUserText = true
+				}
+			}
+		}
+		if hasUserText || !hasTR {
+			break
+		}
+		consecutiveToolResults++
+		if hasErr {
+			errorToolResults++
+		}
+		if consecutiveToolResults >= 6 {
+			break
+		}
+	}
+
+	if errorToolResults >= 2 {
+		return "loop:tool_errors", true
+	}
+
+	// 2. Verifica chamadas idênticas nas últimas 3 mensagens assistant
+	// (suporta Anthropic content[].type="tool_use" e OpenAI tool_calls[].function).
+	seenCalls := make(map[string]int)
+	assistantChecked := 0
+	for i := len(messages) - 1; i >= 0 && assistantChecked < 3; i-- {
+		var msg struct {
+			Role      string          `json:"role"`
+			Content   json.RawMessage `json:"content"`
+			ToolCalls []struct {
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		}
+		if json.Unmarshal(messages[i], &msg) != nil {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(msg.Role), "assistant") {
+			continue
+		}
+		assistantChecked++
+
+		// Formato OpenAI: tool_calls[].function
+		for _, tc := range msg.ToolCalls {
+			if tc.Function.Name == "" {
+				continue
+			}
+			sig := tc.Function.Name + ":" + strings.TrimSpace(tc.Function.Arguments)
+			seenCalls[sig]++
+			if seenCalls[sig] >= 2 {
+				return "loop:same_tool", true
+			}
+		}
+
+		// Formato Anthropic: content[].type="tool_use"
+		var blocks []struct {
+			Type  string          `json:"type"`
+			Name  string          `json:"name"`
+			Input json.RawMessage `json:"input"`
+		}
+		if json.Unmarshal(msg.Content, &blocks) != nil {
+			continue
+		}
+		for _, b := range blocks {
+			if !strings.EqualFold(strings.TrimSpace(b.Type), "tool_use") || b.Name == "" {
+				continue
+			}
+			sig := b.Name + ":" + strings.TrimSpace(string(b.Input))
+			seenCalls[sig]++
+			if seenCalls[sig] >= 2 {
+				return "loop:same_tool", true
+			}
+		}
+	}
+
+	// Observação: não escalamos apenas por muitos tool_results consecutivos
+	// porque agentes em tarefas normais encadeiam dezenas de chamadas diferentes.
+	return "", false
+}
+
+func (ar *autoRouter) escalateIfSmallLoop(d autoDecision, body []byte) autoDecision {
+	if ar == nil || d.targetRoute != ar.smallRoute {
+		return d
+	}
+	var p autoInspectPayload
+	if json.Unmarshal(body, &p) != nil {
+		return d
+	}
+	reason, stuck := detectToolLoop(p.Messages)
+	if !stuck {
+		return d
+	}
+	if ar.mediumRoute != "" {
+		return autoDecision{targetRoute: ar.mediumRoute, reason: reason}
+	}
+	return autoDecision{targetRoute: ar.largeRoute, reason: reason}
 }
 
 func (ar *autoRouter) decide(body []byte) autoDecision {
@@ -591,31 +751,39 @@ func (ar *autoRouter) decide(body []byte) autoDecision {
 
 	tier := "small"
 	reason := "heuristic_small"
-	switch {
-	case ar.toolResultsToSmall && lastMessageHasToolResult(p.Messages) && len(body) <= ar.maxSmallBytes:
-		tier, reason = "small", "tool_result"
-	case !ar.allowThinking && hasThinkingEnabled(p.Thinking):
-		tier, reason = "large", "thinking"
-	case !ar.allowTools && len(p.Tools) > 0:
-		tier, reason = "large", "tools"
-	case ar.taskRouting:
-		text, hasTR := extractLastUserText(p.Messages)
-		tier, reason = classifyTask(text, hasTR, len(body), len(p.Messages), ar)
-	case ar.mediumRoute != "" && ar.maxMediumBytes > 0 && len(body) > ar.maxMediumBytes:
-		tier, reason = "large", "body_size_large"
-	case ar.mediumRoute != "" && ar.maxMediumMessages > 0 && len(p.Messages) > ar.maxMediumMessages:
-		tier, reason = "large", "messages_count_large"
-	case len(body) > ar.maxSmallBytes:
+	if loopReason, stuck := detectToolLoop(p.Messages); stuck {
 		if ar.mediumRoute != "" {
-			tier, reason = "medium", "body_size"
+			tier, reason = "medium", loopReason
 		} else {
-			tier, reason = "large", "body_size"
+			tier, reason = "large", loopReason
 		}
-	case len(p.Messages) > ar.maxSmallMessages:
-		if ar.mediumRoute != "" {
-			tier, reason = "medium", "messages_count"
-		} else {
-			tier, reason = "large", "messages_count"
+	} else {
+		switch {
+		case ar.toolResultsToSmall && lastMessageHasToolResult(p.Messages) && len(body) <= ar.maxSmallBytes:
+			tier, reason = "small", "tool_result"
+		case !ar.allowThinking && hasThinkingEnabled(p.Thinking):
+			tier, reason = "large", "thinking"
+		case !ar.allowTools && len(p.Tools) > 0:
+			tier, reason = "large", "tools"
+		case ar.taskRouting:
+			text, hasTR := extractLastUserText(p.Messages)
+			tier, reason = classifyTask(text, hasTR, len(body), len(p.Messages), ar)
+		case ar.mediumRoute != "" && ar.maxMediumBytes > 0 && len(body) > ar.maxMediumBytes:
+			tier, reason = "large", "body_size_large"
+		case ar.mediumRoute != "" && ar.maxMediumMessages > 0 && len(p.Messages) > ar.maxMediumMessages:
+			tier, reason = "large", "messages_count_large"
+		case len(body) > ar.maxSmallBytes:
+			if ar.mediumRoute != "" {
+				tier, reason = "medium", "body_size"
+			} else {
+				tier, reason = "large", "body_size"
+			}
+		case len(p.Messages) > ar.maxSmallMessages:
+			if ar.mediumRoute != "" {
+				tier, reason = "medium", "messages_count"
+			} else {
+				tier, reason = "large", "messages_count"
+			}
 		}
 	}
 
@@ -662,6 +830,22 @@ func (ar *autoRouter) pinSession(key, tier string) {
 		delete(ar.sessions, oldestKey)
 	}
 	ar.sessions[key] = sessionPin{tier: tier, lastSeen: now}
+}
+
+func stripThinkingField(body []byte) []byte {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return body
+	}
+	if _, ok := fields["thinking"]; !ok {
+		return body
+	}
+	delete(fields, "thinking")
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return body
+	}
+	return out
 }
 
 func rewriteModelField(body []byte, newModel string) []byte {

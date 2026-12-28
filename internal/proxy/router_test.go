@@ -804,3 +804,249 @@ func TestAutoLLMClassifierCache(t *testing.T) {
 		t.Errorf("classifierCalls = %d, quer 1 (cache exato + similaridade)", classifierCalls)
 	}
 }
+
+func TestRouteThinkingCapability(t *testing.T) {
+	makeBackend := func(name string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"backend": name,
+				"body":    string(body),
+			})
+		}))
+	}
+
+	small := makeBackend("small")
+	defer small.Close()
+	medium := makeBackend("medium")
+	defer medium.Close()
+	noThink := makeBackend("iafree")
+	defer noThink.Close()
+
+	thinkFalse := false
+	thinkTrue := true
+	affinityOff := false
+	rt, err := NewRouter(&Config{
+		Listen:  ":0",
+		Default: medium.URL,
+		Routes: map[string]RouteConfig{
+			"llama-small": {URL: small.URL, Thinking: &thinkTrue},
+			"llama-med":   {URL: medium.URL, Thinking: &thinkTrue},
+			"iafree":      {URL: noThink.URL, Thinking: &thinkFalse},
+		},
+		Auto: &AutoConfig{
+			Alias:              "auto",
+			Small:              "llama-small",
+			Medium:             "llama-med",
+			Large:              "iafree",
+			MaxSmallBytes:      1572864,
+			MaxSmallMessages:   10,
+			MaxMediumBytes:     1572864,
+			MaxMediumMessages:  24,
+			SessionAffinity:    &affinityOff,
+			AllowTools:         true,
+			AllowThinking:      true,
+			ToolResultsToSmall: true,
+			TaskRouting:        true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+
+	send := func(body string) (string, string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		rt.ServeHTTP(rec, req)
+		var got map[string]string
+		_ = json.Unmarshal(rec.Body.Bytes(), &got)
+		return got["backend"], got["body"]
+	}
+
+	// 1. Tarefa pesada COM thinking -> iafree não suporta, roteia para medium (llama-med)
+	if b, _ := send(`{"model":"auto","thinking":{"type":"enabled"},"messages":[{"role":"user","content":"refatora a arquitetura de autenticação"}]}`); b != "medium" {
+		t.Errorf("hard with thinking: got %q, quer medium", b)
+	}
+
+	// 2. Tarefa pesada SEM thinking -> vai para iafree normalmente
+	if b, _ := send(`{"model":"auto","messages":[{"role":"user","content":"refatora a arquitetura de autenticação"}]}`); b != "iafree" {
+		t.Errorf("hard without thinking: got %q, quer iafree", b)
+	}
+
+	// 3. Chamada direta para iafree COM thinking -> remove o campo thinking antes de encaminhar
+	if b, outBody := send(`{"model":"iafree","thinking":{"type":"enabled"},"messages":[{"role":"user","content":"oi"}]}`); b != "iafree" || strings.Contains(outBody, `"thinking"`) {
+		t.Errorf("direct no-think strip: backend=%q body=%s", b, outBody)
+	}
+}
+
+func TestAutoLoopEscalation(t *testing.T) {
+	makeBackend := func(name string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"backend": name})
+		}))
+	}
+
+	small := makeBackend("small")
+	defer small.Close()
+	medium := makeBackend("medium")
+	defer medium.Close()
+	large := makeBackend("large")
+	defer large.Close()
+
+	affinityOff := false
+	rt, err := NewRouter(&Config{
+		Listen:  ":0",
+		Default: medium.URL,
+		Routes: map[string]RouteConfig{
+			"llama-small": {URL: small.URL},
+			"llama-med":   {URL: medium.URL},
+			"iafree":      {URL: large.URL},
+		},
+		Auto: &AutoConfig{
+			Alias:              "auto",
+			Small:              "llama-small",
+			Medium:             "llama-med",
+			Large:              "iafree",
+			MaxSmallBytes:      1572864,
+			MaxSmallMessages:   10,
+			MaxMediumBytes:     1572864,
+			MaxMediumMessages:  24,
+			SessionAffinity:    &affinityOff,
+			AllowTools:         true,
+			AllowThinking:      true,
+			ToolResultsToSmall: true,
+			TaskRouting:        true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+
+	send := func(body string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		rt.ServeHTTP(rec, req)
+		var got map[string]string
+		_ = json.Unmarshal(rec.Body.Bytes(), &got)
+		return got["backend"]
+	}
+
+	// 1. Chamada tool_use idêntica repetida -> escala para medium (loop:same_tool)
+	sameTool := `{"model":"auto","tools":[{"name":"bash"}],"messages":[
+		{"role":"user","content":"corrige"},
+		{"role":"assistant","content":[{"type":"tool_use","name":"bash","input":{"cmd":"go test"}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"1","content":"ok"}]},
+		{"role":"assistant","content":[{"type":"tool_use","name":"bash","input":{"cmd":"go test"}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"2","content":"ok"}]}
+	]}`
+	if got := send(sameTool); got != "medium" {
+		t.Errorf("same_tool: got %q, quer medium", got)
+	}
+
+	// 2. 2 tool_results seguidos com is_error=true -> escala para medium (loop:tool_errors)
+	toolErrors := `{"model":"auto","tools":[{"name":"bash"}],"messages":[
+		{"role":"user","content":"corrige"},
+		{"role":"assistant","content":[{"type":"tool_use","name":"bash","input":{"cmd":"a"}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"1","content":"fail","is_error":true}]},
+		{"role":"assistant","content":[{"type":"tool_use","name":"bash","input":{"cmd":"b"}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"2","content":"fail","is_error":true}]}
+	]}`
+	if got := send(toolErrors); got != "medium" {
+		t.Errorf("tool_errors: got %q, quer medium", got)
+	}
+
+	// 3. 4 turnos consecutivos com chamadas DIFERENTES não é loop -> mantém em small
+	manySteps := `{"model":"auto","tools":[{"name":"bash"}],"messages":[
+		{"role":"user","content":"corrige"},
+		{"role":"assistant","content":[{"type":"tool_use","name":"read","input":{"f":"1"}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"1","content":"ok"}]},
+		{"role":"assistant","content":[{"type":"tool_use","name":"read","input":{"f":"2"}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"2","content":"ok"}]},
+		{"role":"assistant","content":[{"type":"tool_use","name":"read","input":{"f":"3"}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"3","content":"ok"}]},
+		{"role":"assistant","content":[{"type":"tool_use","name":"read","input":{"f":"4"}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"4","content":"ok"}]}
+	]}`
+	if got := send(manySteps); got != "small" {
+		t.Errorf("different steps should not trigger loop: got %q, quer small", got)
+	}
+
+	// 4. Formato OpenAI (/v1/chat/completions): tool_calls idênticos repetidos -> escala para medium
+	openaiSameTool := `{"model":"auto","messages":[
+		{"role":"user","content":"continue"},
+		{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"search_web","arguments":"{\"query\":\"Coursera Course 3\"}"}}]},
+		{"role":"tool","tool_call_id":"1","content":"resultado"},
+		{"role":"assistant","tool_calls":[{"id":"2","type":"function","function":{"name":"search_web","arguments":"{\"query\":\"Coursera Course 3\"}"}}]},
+		{"role":"tool","tool_call_id":"2","content":"resultado"}
+	]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(openaiSameTool))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	rt.ServeHTTP(rec, req)
+	var gotOA map[string]string
+	_ = json.Unmarshal(rec.Body.Bytes(), &gotOA)
+	if gotOA["backend"] != "medium" {
+		t.Errorf("openai same_tool: got %q, quer medium", gotOA["backend"])
+	}
+}
+
+func TestRouteFallbackChain(t *testing.T) {
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(1500 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer first.Close()
+
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(1500 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer second.Close()
+
+	third := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var payload struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &payload)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"backend": "third",
+			"model":   payload.Model,
+		})
+	}))
+	defer third.Close()
+
+	rt, err := NewRouter(&Config{
+		Listen:  ":0",
+		Default: second.URL,
+		Routes: map[string]RouteConfig{
+			"iafree":          {URL: first.URL, TimeoutSeconds: 1, MaxRetries: 1, Fallback: "llama.cpp"},
+			"llama.cpp":       {URL: second.URL, TimeoutSeconds: 1, MaxRetries: 1, Fallback: "llama-small.cpp"},
+			"llama-small.cpp": {URL: third.URL, TimeoutSeconds: 1, MaxRetries: 1, Fallback: "iafree"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(`{"model":"iafree","messages":[{"role":"user","content":"oi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	rt.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, quer 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var got map[string]string
+	_ = json.Unmarshal(rec.Body.Bytes(), &got)
+	if got["backend"] != "third" || got["model"] != "llama-small.cpp" {
+		t.Errorf("got (%q, %q), quer (third, llama-small.cpp)", got["backend"], got["model"])
+	}
+}

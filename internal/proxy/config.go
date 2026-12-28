@@ -12,6 +12,14 @@ type RouteConfig struct {
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
 	MaxRetries     int    `json:"max_retries,omitempty"`
 	Fallback       string `json:"fallback,omitempty"`
+	Thinking       *bool  `json:"thinking,omitempty"`
+}
+
+func (rc RouteConfig) supportsThinking() bool {
+	if rc.Thinking == nil {
+		return true
+	}
+	return *rc.Thinking
 }
 
 func (rc *RouteConfig) UnmarshalJSON(data []byte) error {

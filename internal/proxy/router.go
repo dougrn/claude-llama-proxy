@@ -29,14 +29,15 @@ type modelPayload struct {
 }
 
 type routeEntry struct {
-	name       string
-	target     *url.URL
-	apiKey     string
-	proxy      *httputil.ReverseProxy
-	active     *atomic.Int64
-	timeout    time.Duration
-	maxRetries int
-	fallback   string
+	name             string
+	target           *url.URL
+	apiKey           string
+	proxy            *httputil.ReverseProxy
+	active           *atomic.Int64
+	timeout          time.Duration
+	maxRetries       int
+	fallback         string
+	supportsThinking bool
 }
 
 type Router struct {
@@ -118,14 +119,15 @@ func NewRouter(cfg *Config) (*Router, error) {
 		}
 		allowRetry := rc.MaxRetries > 1 || rc.Fallback != "" || respTimeout > 0
 		rt.routes[strings.ToLower(strings.TrimSpace(model))] = routeEntry{
-			name:       model,
-			target:     u,
-			apiKey:     rc.APIKey,
-			proxy:      newReverseProxy(u, rc.APIKey, respTimeout, allowRetry),
-			active:     &atomic.Int64{},
-			timeout:    respTimeout,
-			maxRetries: rc.MaxRetries,
-			fallback:   strings.ToLower(strings.TrimSpace(rc.Fallback)),
+			name:             model,
+			target:           u,
+			apiKey:           rc.APIKey,
+			proxy:            newReverseProxy(u, rc.APIKey, respTimeout, allowRetry),
+			active:           &atomic.Int64{},
+			timeout:          respTimeout,
+			maxRetries:       rc.MaxRetries,
+			fallback:         strings.ToLower(strings.TrimSpace(rc.Fallback)),
+			supportsThinking: rc.supportsThinking(),
 		}
 	}
 
@@ -202,25 +204,44 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	label := model
 	if rt.auto.matches(model) {
 		decision := rt.auto.decide(body)
-		if rt.auto.llmClassifier && decision.reason != "tool_result" && decision.reason != "session_large" {
-			var p autoInspectPayload
-			if json.Unmarshal(body, &p) == nil {
-				userText, _ := extractLastUserText(p.Messages)
-				if smallEntry, ok := rt.routes[rt.auto.smallRoute]; ok {
-					if llmDec, used := rt.auto.classifyWithSmall(r.Context(), smallEntry.target, smallEntry.name, smallEntry.apiKey, userText); used {
-						decision = llmDec
-					}
+		var p autoInspectPayload
+		hasParsed := json.Unmarshal(body, &p) == nil
+		reqThinking := hasParsed && hasThinkingEnabled(p.Thinking)
+
+		if rt.auto.llmClassifier && decision.reason != "tool_result" && decision.reason != "session_large" && !strings.HasPrefix(decision.reason, "loop:") && hasParsed {
+			userText, _ := extractLastUserText(p.Messages)
+			if smallEntry, ok := rt.routes[rt.auto.smallRoute]; ok {
+				if llmDec, used := rt.auto.classifyWithSmall(r.Context(), smallEntry.target, smallEntry.name, smallEntry.apiKey, userText); used {
+					decision = llmDec
+				}
+			}
+		}
+		decision = rt.auto.escalateIfSmallLoop(decision, body)
+		if reqThinking {
+			if chosen, ok := rt.routes[decision.targetRoute]; ok && !chosen.supportsThinking {
+				switch {
+				case rt.auto.mediumRoute != "" && rt.routes[rt.auto.mediumRoute].supportsThinking:
+					decision = autoDecision{targetRoute: rt.auto.mediumRoute, reason: decision.reason + ":no_thinking"}
+				case rt.routes[rt.auto.smallRoute].supportsThinking:
+					decision = autoDecision{targetRoute: rt.auto.smallRoute, reason: decision.reason + ":no_thinking"}
 				}
 			}
 		}
 		if medEntry, ok := rt.routes[rt.auto.mediumRoute]; ok {
-			decision = rt.auto.overflowIfMediumBusy(decision, medEntry.active.Load())
+			cand := rt.auto.overflowIfMediumBusy(decision, medEntry.active.Load())
+			// Não transborda para uma rota sem thinking se a requisição exige thinking
+			if !reqThinking || rt.routes[cand.targetRoute].supportsThinking {
+				decision = cand
+			}
 		}
 		entry := rt.routes[decision.targetRoute]
 		selectedEntry = &entry
 		target = entry.target
 		proxy = entry.proxy
 		forwardBody = rewriteModelField(body, entry.name)
+		if !entry.supportsThinking {
+			forwardBody = stripThinkingField(forwardBody)
+		}
 		r.Body = io.NopCloser(bytes.NewReader(forwardBody))
 		r.ContentLength = int64(len(forwardBody))
 		label = fmt.Sprintf("%s->%s (%s)", model, entry.name, decision.reason)
@@ -229,6 +250,11 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			selectedEntry = &entry
 			target = entry.target
 			proxy = entry.proxy
+			if !entry.supportsThinking && len(body) > 0 {
+				forwardBody = stripThinkingField(body)
+				r.Body = io.NopCloser(bytes.NewReader(forwardBody))
+				r.ContentLength = int64(len(forwardBody))
+			}
 		}
 	}
 
@@ -250,60 +276,78 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mw := &metricsWriter{ResponseWriter: w, m: m}
 
 	if selectedEntry != nil && (selectedEntry.maxRetries > 1 || selectedEntry.fallback != "" || selectedEntry.timeout > 0) {
-		attempts := selectedEntry.maxRetries
-		if attempts <= 0 {
-			attempts = 1
-		}
+		visited := make(map[string]bool)
+		cur := *selectedEntry
+		curKey := strings.ToLower(strings.TrimSpace(cur.name))
+		curBody := forwardBody
 		var lastErr error
 		succeeded := false
-		for attempt := 1; attempt <= attempts; attempt++ {
-			if r.Context().Err() != nil {
-				lastErr = r.Context().Err()
-				break
-			}
-			var attemptErr error
-			reqCtx := context.WithValue(r.Context(), retryErrKey{}, &attemptErr)
-			reqCopy := r.Clone(reqCtx)
-			if len(forwardBody) > 0 {
-				reqCopy.Body = io.NopCloser(bytes.NewReader(forwardBody))
-				reqCopy.ContentLength = int64(len(forwardBody))
-			}
-			proxy.ServeHTTP(mw, reqCopy)
-			if attemptErr == nil {
-				succeeded = true
-				break
-			}
-			lastErr = attemptErr
-			log.Printf("#%d [RETRY] model=%s tentativa %d/%d falhou (%v)", id, selectedEntry.name, attempt, attempts, attemptErr)
-		}
-		if !succeeded {
-			if selectedEntry.fallback != "" {
-				fb := rt.routes[selectedEntry.fallback]
-				fbBody := forwardBody
-				if len(forwardBody) > 0 {
-					fbBody = rewriteModelField(forwardBody, fb.name)
+		isFirstHop := true
+
+		for {
+			visited[curKey] = true
+			if !isFirstHop {
+				if cur.active != nil {
+					cur.active.Add(1)
+					defer cur.active.Add(-1)
 				}
-				fbReq := r.Clone(r.Context())
-				if len(fbBody) > 0 {
-					fbReq.Body = io.NopCloser(bytes.NewReader(fbBody))
-					fbReq.ContentLength = int64(len(fbBody))
+				if len(curBody) > 0 {
+					curBody = rewriteModelField(curBody, cur.name)
+					if !cur.supportsThinking {
+						curBody = stripThinkingField(curBody)
+					}
 				}
-				log.Printf("#%d [FALLBACK] model=%s -> %s (após %d tentativas)", id, selectedEntry.name, fb.name, attempts)
-				label = fmt.Sprintf("%s->%s (fallback)", label, fb.name)
+				label = fmt.Sprintf("%s->%s (fallback)", label, cur.name)
 				m.modelLabel = label
-				target = fb.target
-				if fb.active != nil {
-					fb.active.Add(1)
-					defer fb.active.Add(-1)
-				}
-				fb.proxy.ServeHTTP(mw, fbReq)
-			} else if lastErr != nil {
-				code := http.StatusBadGateway
-				if errors.Is(lastErr, context.DeadlineExceeded) || strings.Contains(strings.ToLower(lastErr.Error()), "timeout") {
-					code = http.StatusGatewayTimeout
-				}
-				http.Error(mw, "bad gateway: "+lastErr.Error(), code)
+				target = cur.target
 			}
+
+			attempts := cur.maxRetries
+			if attempts <= 0 {
+				attempts = 1
+			}
+			for attempt := 1; attempt <= attempts; attempt++ {
+				if r.Context().Err() != nil {
+					lastErr = r.Context().Err()
+					break
+				}
+				var attemptErr error
+				reqCtx := context.WithValue(r.Context(), retryErrKey{}, &attemptErr)
+				reqCopy := r.Clone(reqCtx)
+				if len(curBody) > 0 {
+					reqCopy.Body = io.NopCloser(bytes.NewReader(curBody))
+					reqCopy.ContentLength = int64(len(curBody))
+				}
+				cur.proxy.ServeHTTP(mw, reqCopy)
+				if attemptErr == nil {
+					succeeded = true
+					break
+				}
+				lastErr = attemptErr
+				log.Printf("#%d [RETRY] model=%s tentativa %d/%d falhou (%v)", id, cur.name, attempt, attempts, attemptErr)
+			}
+			if succeeded || r.Context().Err() != nil {
+				break
+			}
+			if cur.fallback == "" || visited[cur.fallback] {
+				break
+			}
+			next, ok := rt.routes[cur.fallback]
+			if !ok {
+				break
+			}
+			log.Printf("#%d [FALLBACK] model=%s -> %s (após %d tentativas)", id, cur.name, next.name, attempts)
+			cur = next
+			curKey = strings.ToLower(strings.TrimSpace(cur.name))
+			isFirstHop = false
+		}
+
+		if !succeeded && lastErr != nil {
+			code := http.StatusBadGateway
+			if errors.Is(lastErr, context.DeadlineExceeded) || strings.Contains(strings.ToLower(lastErr.Error()), "timeout") {
+				code = http.StatusGatewayTimeout
+			}
+			http.Error(mw, "bad gateway: "+lastErr.Error(), code)
 		}
 	} else {
 		proxy.ServeHTTP(mw, r)

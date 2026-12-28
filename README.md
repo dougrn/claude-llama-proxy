@@ -102,13 +102,14 @@ Exemplo de `config.json`:
 | --- | --- |
 | `listen` | Endereço/porta de escuta do proxy (padrão: `:8000`). |
 | `default` | Backend padrão quando o `model` não está em `routes` ou em requisições sem JSON (ex.: `GET /health`). |
-| `routes` | Mapa de `model` (case-insensitive) para uma URL string **ou** objeto `{ "url": "...", "api_key": "...", "timeout_seconds": 30, "max_retries": 3, "fallback": "llama.cpp" }`. Quando `timeout_seconds`/`max_retries`/`fallback` são definidos, o proxy tenta até `max_retries` vezes (em timeout de resposta, erro de conexão ou `5xx`) antes de reencaminhar para `fallback` reescrevendo o campo `model`. |
+| `routes` | Mapa de `model` (case-insensitive) para uma URL string **ou** objeto `{ "url": "...", "api_key": "...", "timeout_seconds": 30, "max_retries": 3, "fallback": "llama.cpp", "thinking": true }`. `thinking` (padrão `true`) informa se a rota suporta *thinking*: se `false`, o `auto` desvia requisições com `thinking` ativo para outra rota compatível e chamadas diretas têm o campo `"thinking"` removido antes do envio. |
 | `auto` | *(Opcional)* Habilita roteamento automático quando o cliente pede `alias` (padrão: `"auto"`). Campos: `small`, `medium` *(opcional, ativa 3 tiers)*, `large`, `max_small_bytes` (padrão: `16384`), `max_small_messages` (padrão: `4`), `max_medium_bytes`, `max_medium_messages`, `medium_max_concurrent`, `medium_overflow` (`"large"` ou `"small"`), `session_affinity` (padrão: `true`), `allow_tools` (`false`), `allow_thinking` (`false`), `tool_results_to_small` (`false`), `task_routing` (`false`), `llm_classifier` (`false`) e `classifier_timeout_seconds` (padrão: `5`). |
 
 ### Roteamento automático (`auto`)
 
 Quando o bloco `auto` está configurado no `config.json`, requisições com `"model": "auto"` (case-insensitive) são classificadas (em 2 tiers `small`/`large`, ou 3 tiers `small`/`medium`/`large` se `medium` estiver definido):
 
+- **Detecção automática de loop no `small`:** suporta Anthropic (`/v1/messages`) e OpenAI (`/v1/chat/completions`). Se o modelo menor repetir a mesma chamada de ferramenta (`loop:same_tool`) ou acumular `2+` retornos `tool_result` com `is_error: true` (`loop:tool_errors`), o proxy escala automaticamente para `medium` (ou `large` se `medium` não estiver definido).
 - Vai para **`small`** se `tool_results_to_small: true` e a última mensagem contiver um bloco `tool_result` dentro de `max_small_bytes`.
 - Com `llm_classifier: true`, consulta o modelo **`small`** com uma chamada curta sem stream (`max_tokens: 16`) pedindo apenas `SMALL`, `MEDIUM` ou `LARGE` (removendo `<system-reminder>` antes de julgar) e faz cache em memória (TTL de 30 min, até 256 entradas) para prompts **exatos** (`llm_cache:*`) e **semelhantes** (`llm_sim:*`, similaridade Jaccard `>= 0.75`). Se falhar ou exceder `classifier_timeout_seconds`, cai na heurística local.
 - Com `task_routing: true`, analisa o texto do **último prompt do usuário** (já sem `<system-reminder>`) junto com o tamanho da conversa para escolher entre `small`, `medium` e `large`.

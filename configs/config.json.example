@@ -7,7 +7,8 @@
       "api_key": "COLOQUE_SUA_CHAVE_AQUI",
       "timeout_seconds": 30,
       "max_retries": 3,
-      "fallback": "llama.cpp"
+      "fallback": "llama.cpp",
+      "thinking": false
     },
     "llama.cpp": "http://127.0.0.1:8080",
     "llama-small.cpp": "http://127.0.0.1:8090"
